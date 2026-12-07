@@ -24,6 +24,7 @@ struct ServerOptions {
     Sampling sampling{};
     ImageOptions images{};
     bool structured_outputs = true;
+    std::string api_key;
 };
 
 class ChatService {

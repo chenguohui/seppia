@@ -34,6 +34,7 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <algorithm>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -88,7 +89,16 @@ Sampling generation_defaults(const std::filesystem::path& model_path) {
     return s;
 }
 
+bool is_loopback_host(std::string_view host) {
+    const std::string lower = parse::ascii_lower(parse::trim_ascii(host));
+    if (lower == "localhost" || lower == "::1" || lower == "[::1]") return true;
+    if (!lower.starts_with("127.")) return false;
+    return std::all_of(lower.begin(), lower.end(), [](unsigned char c) {
+        return (c >= '0' && c <= '9') || c == '.';
+    });
 }
+
+}  // namespace
 
 int serve(int argc, char** argv) {
     EngineFlags ef;
@@ -96,6 +106,8 @@ int serve(int argc, char** argv) {
     std::string model_id;
     std::string log_level = "INFO";
     std::string structured_outputs_opt = "on";
+    std::string api_key;
+    std::string api_key_file;
     int port = 8003;
     int max_queue = 4;
     int max_model_len = 0;
@@ -112,6 +124,9 @@ int serve(int argc, char** argv) {
     ap.section("serve options");
     ap.option("--host", "ADDR", "address to bind (default: 127.0.0.1)", &host);
     ap.option("--port", "PORT", "port to listen on (default: 8003)", &port);
+    ap.option("--api-key", "KEY", "require this key on every /v1/* route (default: no auth)", &api_key);
+    ap.option("--api-key-file", "PATH", "read the key from a file, keeping it out of the process list",
+              &api_key_file);
     ap.advanced_option("--max-queue", "N", "waiting requests allowed behind active job (default: 4)", &max_queue);
     ap.advanced_option("--max-model-len", "N", "override API context limit", &max_model_len);
     ap.option("--model-id", "NAME", "model name reported by API", &model_id);
@@ -169,6 +184,31 @@ int serve(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
 #endif
 
+    const bool key_inline = ap.given("--api-key");
+    const bool key_from_file = ap.given("--api-key-file");
+    if (key_inline && key_from_file) {
+        std::cerr << "seppia serve: error: pass --api-key or --api-key-file, not both\n";
+        return 2;
+    }
+    if (key_from_file) {
+        try {
+            api_key = os::read_text(api_key_file);
+        } catch (const std::exception& e) {
+            std::cerr << "seppia serve: error: cannot read --api-key-file: " << e.what() << "\n";
+            return 2;
+        }
+    }
+    if (!key_inline && !key_from_file) api_key = env::str("SEPPIA_API_KEY");
+    api_key = std::string{parse::trim_ascii(api_key)};
+    if ((key_inline || key_from_file) && api_key.empty()) {
+        std::cerr << "seppia serve: error: the API key is empty\n";
+        return 2;
+    }
+    if (api_key.find_first_of("\r\n") != std::string::npos) {
+        std::cerr << "seppia serve: error: the API key must not contain a newline\n";
+        return 2;
+    }
+
     try {
         const Options options = build_engine_options(ap, ef);
         if (options.model_path.empty()) {
@@ -183,6 +223,7 @@ int serve(int argc, char** argv) {
         serve::ServerOptions srv_opts;
         srv_opts.max_queue = max_queue;
         srv_opts.structured_outputs = (so_lower == "on");
+        srv_opts.api_key = api_key;
         srv_opts.max_model_len = max_model_len;
         srv_opts.model_id = model_id;
         srv_opts.sampling = generation_defaults(options.model_path);
@@ -201,6 +242,13 @@ int serve(int argc, char** argv) {
         if (!server.bind(host, port)) {
             log::error("cannot bind " + host + ":" + std::to_string(port));
             return 1;
+        }
+        if (api_key.empty() && !is_loopback_host(host)) {
+            log::warn("listening on " + host +
+                      " with no --api-key: anyone able to reach this port can submit prompts "
+                      "and spend this GPU");
+        } else if (!api_key.empty()) {
+            log::info("API key required on /v1/* routes");
         }
 
 #ifdef _WIN32
