@@ -74,6 +74,32 @@
       "cacheVariables": {
         "SEPPIA_BUILD_TESTS": "OFF"
       }
+    },
+    {
+      "name": "cpu-asan",
+      "inherits": "cpu-tests",
+      "displayName": "CPU-only tests with ASan + UBSan + LSan",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined,float-cast-overflow",
+        "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined,float-cast-overflow"
+      }
+    },
+    {
+      "name": "cpu-tsan",
+      "inherits": "cpu-tests",
+      "displayName": "CPU-only tests with TSan",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CXX_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread",
+        "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=thread"
+      }
     }
   ],
   "buildPresets": [
@@ -104,6 +130,14 @@
     {
       "name": "release",
       "configurePreset": "release"
+    },
+    {
+      "name": "cpu-asan",
+      "configurePreset": "cpu-asan"
+    },
+    {
+      "name": "cpu-tsan",
+      "configurePreset": "cpu-tsan"
     }
   ],
   "testPresets": [
@@ -130,6 +164,16 @@
           "label": "cpu"
         }
       }
+    },
+    {
+      "name": "cpu-asan",
+      "inherits": "cpu-tests",
+      "configurePreset": "cpu-asan"
+    },
+    {
+      "name": "cpu-tsan",
+      "inherits": "cpu-tests",
+      "configurePreset": "cpu-tsan"
     }
   ],
   "workflowPresets": [
@@ -147,6 +191,22 @@
         { "type": "configure", "name": "dev" },
         { "type": "build", "name": "dev" },
         { "type": "test", "name": "dev" }
+      ]
+    },
+    {
+      "name": "cpu-asan",
+      "steps": [
+        { "type": "configure", "name": "cpu-asan" },
+        { "type": "build", "name": "cpu-asan" },
+        { "type": "test", "name": "cpu-asan" }
+      ]
+    },
+    {
+      "name": "cpu-tsan",
+      "steps": [
+        { "type": "configure", "name": "cpu-tsan" },
+        { "type": "build", "name": "cpu-tsan" },
+        { "type": "test", "name": "cpu-tsan" }
       ]
     }
   ]

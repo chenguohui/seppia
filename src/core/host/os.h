@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -128,6 +129,19 @@ HostMemInfo host_mem_info() noexcept;
 std::size_t host_pin_limit_bytes() noexcept;
 std::size_t host_pin_headroom_bytes() noexcept;
 void trim_working_set(std::size_t min_reclaimable_bytes = 0) noexcept;
+
+namespace detail {
+
+struct CgroupMemCap {
+    std::size_t limit_bytes = std::numeric_limits<std::size_t>::max();
+    std::size_t available_bytes = std::numeric_limits<std::size_t>::max();
+};
+
+CgroupMemCap read_cgroup_mem(const std::filesystem::path& proc_cgroup_path,
+                             const std::filesystem::path& cgroup_root) noexcept;
+HostMemInfo clamp_cgroup_mem(HostMemInfo info, const CgroupMemCap& cg) noexcept;
+
+}  // namespace detail
 
 bool within_pin_limit(std::size_t bytes) noexcept;
 bool has_ram_headroom(std::size_t bytes, std::size_t headroom_bytes) noexcept;

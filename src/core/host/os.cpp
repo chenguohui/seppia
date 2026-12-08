@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -164,6 +165,45 @@ std::size_t round_up_page_checked(std::size_t bytes) {
     return math::align_up(bytes, pg);
 }
 #endif
+
+std::optional<std::size_t> parse_u64(std::string_view sv) noexcept {
+    sv = parse::trim_ascii(sv);
+    if (sv.empty() || sv.front() < '0' || sv.front() > '9') return std::nullopt;
+    std::size_t val = 0;
+    const char* end = sv.data() + sv.size();
+    const auto [ptr, ec] = std::from_chars(sv.data(), end, val);
+    if (ec != std::errc{} || ptr != end) return std::nullopt;
+    return val;
+}
+
+std::optional<std::size_t> read_cgroup_u64(const fs::path& path) noexcept {
+    try {
+        std::ifstream in(path);
+        std::string line;
+        if (!std::getline(in, line)) return std::nullopt;
+        for (std::string extra; std::getline(in, extra);) {
+            if (!parse::trim_ascii(extra).empty()) return std::nullopt;
+        }
+        return parse_u64(line);
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::size_t read_cgroup_stat_field(const fs::path& path, std::string_view field) noexcept {
+    try {
+        std::ifstream in(path);
+        for (std::string line; std::getline(in, line);) {
+            const std::string_view sv = parse::trim_ascii(line);
+            const std::size_t sp = sv.find_first_of(" \t");
+            if (sp != std::string_view::npos && sv.substr(0, sp) == field) {
+                return parse_u64(sv.substr(sp + 1)).value_or(0);
+            }
+        }
+    } catch (...) {
+    }
+    return 0;
+}
 
 std::size_t ram_override_bytes() noexcept {
     const std::string raw = env_var("SEPPIA_HOST_RAM_MB");
@@ -1357,6 +1397,10 @@ HostMemInfo host_mem_info() noexcept {
     info.available_bytes = lm.available;
     info.commit_available_bytes = lm.available;
     info.reclaimable_ws_bytes = 0;
+#ifdef __linux__
+    info = detail::clamp_cgroup_mem(
+        info, detail::read_cgroup_mem("/proc/self/cgroup", "/sys/fs/cgroup"));
+#endif
 #endif
     if (const std::size_t over = ram_override_bytes(); over > 0) {
         info.total_bytes = over;
@@ -1367,6 +1411,74 @@ HostMemInfo host_mem_info() noexcept {
     }
     return info;
 }
+
+namespace detail {
+
+CgroupMemCap read_cgroup_mem(const fs::path& proc_cgroup_path,
+                             const fs::path& cgroup_root) noexcept {
+    CgroupMemCap cap;
+    try {
+        std::ifstream cg(proc_cgroup_path);
+        if (!cg) return cap;
+        std::string rel;
+        bool found = false;
+        for (std::string line; std::getline(cg, line);) {
+            if (line.rfind("0::", 0) == 0) {
+                rel = line.substr(3);
+                found = true;
+                break;
+            }
+        }
+        if (!found) return cap;
+        while (!rel.empty() && (rel.back() == '\r' || rel.back() == '\n' || rel.back() == '/')) {
+            rel.pop_back();
+        }
+        constexpr std::size_t k_max_depth = 64;
+        std::vector<fs::path> dirs;
+        dirs.push_back(cgroup_root);
+        std::size_t pos = 0;
+        while (pos < rel.size()) {
+            const std::size_t slash = rel.find('/', pos);
+            const std::string_view part =
+                slash == std::string_view::npos ? std::string_view(rel).substr(pos)
+                                                : std::string_view(rel).substr(pos, slash - pos);
+            if (!part.empty() && part != ".") {
+                if (part == ".." || dirs.size() >= k_max_depth) return cap;
+                dirs.push_back(dirs.back() / part);
+            }
+            if (slash == std::string_view::npos) break;
+            pos = slash + 1;
+        }
+        for (std::size_t i = dirs.size(); i > 0; --i) {
+            const fs::path& dir = dirs[i - 1];
+            if (const auto lim = read_cgroup_u64(dir / "memory.max")) {
+                cap.limit_bytes = std::min(cap.limit_bytes, *lim);
+                const std::size_t cur = read_cgroup_u64(dir / "memory.current").value_or(0);
+                const std::size_t inactive_file =
+                    read_cgroup_stat_field(dir / "memory.stat", "inactive_file");
+                const std::size_t used = cur > inactive_file ? cur - inactive_file : std::size_t{0};
+                const std::size_t avail = *lim > used ? *lim - used : std::size_t{0};
+                cap.available_bytes = std::min(cap.available_bytes, avail);
+            }
+        }
+    } catch (...) {
+    }
+    return cap;
+}
+
+HostMemInfo clamp_cgroup_mem(HostMemInfo info, const CgroupMemCap& cg) noexcept {
+    if (cg.limit_bytes < std::numeric_limits<std::size_t>::max()) {
+        info.total_bytes =
+            info.total_bytes > 0 ? std::min(info.total_bytes, cg.limit_bytes) : cg.limit_bytes;
+        const std::size_t max_avail = std::min(info.total_bytes, cg.available_bytes);
+        info.available_bytes = std::min(info.available_bytes, max_avail);
+        info.commit_available_bytes = std::min(info.commit_available_bytes, max_avail);
+        info.reclaimable_ws_bytes = std::min(info.reclaimable_ws_bytes, info.available_bytes);
+    }
+    return info;
+}
+
+}  // namespace detail
 
 std::size_t host_pin_limit_bytes() noexcept {
     if (const std::string raw = env_var("SEPPIA_HOST_PIN_LIMIT_MB"); !raw.empty()) {
