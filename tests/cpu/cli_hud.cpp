@@ -180,11 +180,14 @@ void test_format_banner() {
     SEPPIA_TEST_CHECK(col.find("196,608 tok") != std::string::npos);
     SEPPIA_TEST_CHECK(col.find("DFlash2 drafter") != std::string::npos);
     SEPPIA_TEST_CHECK(col.find("http://127.0.0.1:8080") != std::string::npos);
+    SEPPIA_TEST_CHECK(col.find("BUSL-1.1 (free < $1M)") != std::string::npos);
+    SEPPIA_TEST_CHECK(col.find("enterprise@scrapegraphai.com") != std::string::npos);
 
     const std::string ascii = cli::format_banner(stats, "http://127.0.0.1:8080", false);
     SEPPIA_TEST_CHECK(ascii.find("\x1b[") == std::string::npos);
     SEPPIA_TEST_CHECK(ascii.find("sfumato - seppia v") != std::string::npos);
     SEPPIA_TEST_CHECK(ascii.find(". : = +###") != std::string::npos);
+    SEPPIA_TEST_CHECK(ascii.find("BUSL-1.1 (free < $1M) | enterprise@scrapegraphai.com") != std::string::npos);
 
     stats.dense_summary = "super_long_quantization_summary_exceeding_twenty_four_cells";
     const std::string elided = cli::format_banner(stats, "http://127.0.0.1:8080", false);
