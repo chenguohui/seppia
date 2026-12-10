@@ -21,6 +21,39 @@
 
 namespace seppia {
 
+namespace {
+
+constexpr int k_min_boundary_tokens = 256;
+
+bool prefill_range(models::ModelRuntime& runtime, draft::Drafter* drafter, const Prompt& prompt,
+                   int start, int end, CancelToken cancel, const float*& last_logits_dev) {
+    const models::PrefillRequest req{
+        .tokens = prompt.ids.subspan(static_cast<std::size_t>(start),
+                                     static_cast<std::size_t>(end - start)),
+        .images = prompt.images,
+        .start_pos = start,
+        .record_taps = drafter != nullptr && drafter->has_taps(),
+        .cancel = cancel,
+    };
+    const models::PrefillResult pre = runtime.prefill(req, drafter);
+    if (pre.cancelled) return false;
+    last_logits_dev = pre.last_logits_dev;
+    return true;
+}
+
+int pick_boundary(const Prompt& prompt, int start, int chunk_tokens) noexcept {
+    const int n = static_cast<int>(prompt.ids.size());
+    if (!prompt.images.empty() || prompt.generation_prompt_tokens <= 0 || chunk_tokens <= 0) {
+        return n;
+    }
+    const int target = n - prompt.generation_prompt_tokens;
+    if (target <= start) return n;
+    const int boundary = start + ((target - start) / chunk_tokens) * chunk_tokens;
+    return boundary >= k_min_boundary_tokens && boundary > start ? boundary : n;
+}
+
+}
+
 void register_builtin_models() {
     static std::once_flag once;
     std::call_once(once, [] {
@@ -85,13 +118,14 @@ Session::Session(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::S
       store_(store),
       min_park_tokens_(std::max(0, min_park_tokens)) {}
 
-bool Session::park_checkpoint() {
+bool Session::park_checkpoint(bool warmed_prefix) {
     if (store_ == nullptr || !has_checkpoint_) return false;
     const int n = static_cast<int>(checkpoint_ids_.size());
     if (n < min_park_tokens_) return false;
 
     tier::Entry entry;
     entry.tokens = checkpoint_ids_;
+    entry.warmed_prefix = warmed_prefix;
     entry.runtime_metadata = runtime_.checkpoint_metadata();
     if (drafter_ != nullptr) {
         const std::span<const int32_t> ctx = drafter_->context_tokens();
@@ -104,6 +138,13 @@ bool Session::park_checkpoint() {
         src.insert(src.end(), draft_spans.begin(), draft_spans.end());
     }
     return store_->park(std::move(entry), src, runtime_.stream()).has_value();
+}
+
+void Session::save_checkpoint(std::span<const int32_t> ids, int tokens) {
+    runtime_.save_device_checkpoint();
+    if (drafter_ != nullptr) drafter_->save_checkpoint(runtime_.stream());
+    checkpoint_ids_.assign(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(tokens));
+    has_checkpoint_ = true;
 }
 
 void Session::reset_all() {
@@ -180,7 +221,11 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
     if (parked_match.has_value()) {
         const uint64_t restore_id = parked_match->id;
         const int matched = static_cast<int>(parked_meta->entry.tokens.size());
-        park_checkpoint();
+        const bool is_parked_prefix =
+            parked_meta->entry.tokens.size() <= checkpoint_ids_.size() &&
+            std::equal(parked_meta->entry.tokens.begin(), parked_meta->entry.tokens.end(),
+                       checkpoint_ids_.begin());
+        if (!is_parked_prefix) park_checkpoint();
 
         std::vector<DeviceSpan> parked_dst = runtime_.park_write_spans(matched);
         if (drafter_ != nullptr) {
@@ -223,6 +268,7 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
         start = static_cast<int>(tokens_in_state_.size());
         reuse = ReuseMode::extend;
     } else if (can_checkpoint) {
+        if (checkpoint_ids_.size() < n) park_checkpoint();
         runtime_.restore_device_checkpoint();
         if (drafter_ != nullptr) drafter_->restore_checkpoint(runtime_.stream());
         tokens_in_state_ = checkpoint_ids_;
@@ -238,25 +284,22 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
     }
 
     if (static_cast<std::size_t>(start) < n) {
-        const models::PrefillRequest req{
-            .tokens = ids.subspan(static_cast<std::size_t>(start)),
-            .images = prompt.images,
-            .start_pos = start,
-            .record_taps = drafter_ != nullptr && drafter_->has_taps(),
-            .cancel = cancel,
-        };
-        const models::PrefillResult pre = runtime_.prefill(req, drafter_);
-        if (pre.cancelled) {
+        const int total = static_cast<int>(n);
+        const int boundary = pick_boundary(prompt, start, runtime_.prefill_chunk_tokens());
+        const bool is_split = boundary > start && boundary < total;
+        if (is_split &&
+            !prefill_range(runtime_, drafter_, prompt, start, boundary, cancel, last_logits_dev)) {
             return PrefillOutcome{nullptr, start, reuse, true};
         }
-        last_logits_dev = pre.last_logits_dev;
+        if (is_split) save_checkpoint(ids, boundary);
+        const int tail_start = is_split ? boundary : start;
+        if (!prefill_range(runtime_, drafter_, prompt, tail_start, total, cancel,
+                           last_logits_dev)) {
+            return PrefillOutcome{nullptr, start, reuse, true};
+        }
         tokens_in_state_.assign(ids.begin(), ids.end());
         drafter_in_step_ = true;
-
-        runtime_.save_device_checkpoint();
-        if (drafter_ != nullptr) drafter_->save_checkpoint(runtime_.stream());
-        checkpoint_ids_ = tokens_in_state_;
-        has_checkpoint_ = true;
+        if (!is_split) save_checkpoint(ids, total);
     }
 
     return PrefillOutcome{last_logits_dev, start, reuse, false};

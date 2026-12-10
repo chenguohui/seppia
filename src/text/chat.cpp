@@ -3,6 +3,7 @@
 #include "core/host/gguf.h"
 #include "core/host/os.h"
 #include "core/host/parse.h"
+#include "core/host/perf.h"
 #include "text/jinja.h"
 #include "text/pyjson.h"
 #include "text/unicode.h"
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <unordered_map>
 #include <unordered_set>
@@ -808,7 +810,37 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
         prompt.text += d.text_channel;
         prompt.prefill_ids = no_thinking_prefill();
     }
-    prompt.ids = encode_prompt(*data_, prompt.text);
+    std::optional<std::string> without_generation;
+    if (d.add_generation_prompt) {
+        context["add_generation_prompt"] = false;
+        try {
+            without_generation = data_->chat_template.render(context);
+        } catch (const TemplateError&) {
+            perf::state().note("generation_boundary_unsupported",
+                               "chat template cannot render without the generation prompt");
+        }
+    }
+    const bool has_generation_suffix =
+        without_generation.has_value() && prompt.text.size() > without_generation->size() &&
+        prompt.text.compare(0, without_generation->size(), *without_generation) == 0;
+    if (has_generation_suffix) {
+        const std::vector<int32_t> without_ids = encode_prompt(*data_, *without_generation);
+        prompt.ids = encode_prompt(*data_, prompt.text);
+        if (without_ids.size() <= prompt.ids.size() &&
+            std::equal(without_ids.begin(), without_ids.end(), prompt.ids.begin())) {
+            prompt.generation_prompt_tokens =
+                static_cast<int>(prompt.ids.size() - without_ids.size());
+        } else {
+            perf::state().note("generation_boundary_unsupported",
+                               "generation prompt tokens differ from the rendered suffix");
+        }
+    } else {
+        if (without_generation.has_value()) {
+            perf::state().note("generation_boundary_unsupported",
+                               "generation prompt is not a rendered suffix");
+        }
+        prompt.ids = encode_prompt(*data_, prompt.text);
+    }
     return prompt;
 }
 

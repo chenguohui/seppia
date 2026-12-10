@@ -38,12 +38,13 @@ class Session {
     PrefillOutcome prepare_and_prefill(const Prompt& prompt, CancelToken cancel);
     void note_decoded(std::span<const int32_t> materialized_tokens, bool drafter_synced);
     void forget_state() noexcept;
-    bool park_checkpoint();
+    bool park_checkpoint(bool warmed_prefix = false);
 
     int used_ctx_tokens() const noexcept { return static_cast<int>(tokens_in_state_.size()); }
 
   private:
     void reset_all();
+    void save_checkpoint(std::span<const int32_t> ids, int tokens);
 
     models::ModelRuntime& runtime_;
     draft::Drafter* drafter_ = nullptr;

@@ -694,6 +694,9 @@ void test_response_format_parsing_and_toggle() {
     {
         const serve::ChatRequest r = serve::parse_request(base, fmt, 4096);
         SEPPIA_TEST_CHECK(!r.response_format.is_constrained());
+        const std::vector<int32_t> generation =
+            fmt.tokenizer().encode("<|im_start|>assistant\n<think>", true);
+        SEPPIA_TEST_EQ(r.generation_prompt_tokens, static_cast<int>(generation.size()));
     }
     {
         Json b = base;
