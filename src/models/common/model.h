@@ -147,6 +147,7 @@ class ModelRuntime {
 
     virtual std::size_t checkpoint_bytes() const noexcept = 0;
     virtual std::size_t full_rows_bytes(int tokens) const noexcept = 0;
+    virtual int prefill_chunk_tokens() const noexcept { return 0; }
     virtual void save_device_checkpoint() = 0;
     virtual void restore_device_checkpoint() = 0;
     virtual std::vector<int32_t> checkpoint_metadata() const { return {}; }

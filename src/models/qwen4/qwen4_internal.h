@@ -383,6 +383,7 @@ class Qwen4Runtime final : public ModelRuntime {
     const float* checkpoint_logits_dev() const noexcept override { return state_->ckpt_logits; }
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
+    int prefill_chunk_tokens() const noexcept override { return prefill_chunk_cap(); }
 
   private:
     friend class MtpDrafter;

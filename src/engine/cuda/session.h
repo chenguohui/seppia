@@ -44,6 +44,7 @@ class Session {
 
   private:
     void reset_all();
+    void save_checkpoint(std::span<const int32_t> ids, int tokens);
 
     models::ModelRuntime& runtime_;
     draft::Drafter* drafter_ = nullptr;

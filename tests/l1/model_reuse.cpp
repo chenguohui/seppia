@@ -1,6 +1,9 @@
 #include "l1_common.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdio>
+#include <exception>
 #include <vector>
 
 using namespace seppia;
@@ -62,7 +65,54 @@ int main() {
             SEPPIA_TEST_CHECK(none_out.tokens == ext_out.tokens);
             SEPPIA_TEST_CHECK(none_out.tokens == ckpt_out.tokens);
         }
+
+        constexpr int k_generation_tokens = 16;
+        std::vector<int32_t> boundary_prompt = make_random_ids(205, 584);
+        const std::vector<int32_t> generation_suffix = make_random_ids(206, k_generation_tokens);
+        boundary_prompt.insert(boundary_prompt.end(), generation_suffix.begin(),
+                               generation_suffix.end());
+        const GenOut boundary_out = run_generate(*fresh_engine, boundary_prompt, 8, greedy, {},
+                                                 k_generation_tokens);
+        SEPPIA_TEST_EQ(boundary_out.stats.reuse, ReuseMode::none);
+
+        std::vector<int32_t> branch_prompt = boundary_prompt;
+        const std::vector<int32_t> branch_suffix = make_random_ids(207, k_generation_tokens);
+        std::copy(branch_suffix.begin(), branch_suffix.end(),
+                  branch_prompt.end() - static_cast<std::ptrdiff_t>(k_generation_tokens));
+        const GenOut branch_out = run_generate(*fresh_engine, branch_prompt, 8, greedy, {},
+                                               k_generation_tokens);
+        SEPPIA_TEST_EQ(branch_out.stats.reuse, ReuseMode::checkpoint);
+        SEPPIA_TEST_EQ(branch_out.stats.reused_tokens, 512);
+
         fresh_engine.reset();
+        fresh_engine = open_engine(opt);
+        const GenOut branch_none = run_generate(*fresh_engine, branch_prompt, 8, greedy, {},
+                                                k_generation_tokens);
+        SEPPIA_TEST_EQ(branch_none.stats.reuse, ReuseMode::none);
+        if (!sealed_kv) {
+            SEPPIA_TEST_CHECK(branch_none.tokens == branch_out.tokens);
+        }
+        fresh_engine.reset();
+
+        Options draft_opt = opt;
+        draft_opt.overrides.drafter = draft::Kind::dflash2;
+        try {
+            auto draft_engine = open_engine(draft_opt);
+            if (draft_engine->live_stats().drafter != draft::Kind::dflash2) {
+                std::printf("SKIP: DFlash2 boundary reuse (drafter unavailable)\n");
+            } else {
+                const GenOut draft_boundary = run_generate(*draft_engine, boundary_prompt, 8,
+                                                           greedy, {}, k_generation_tokens);
+                SEPPIA_TEST_EQ(draft_boundary.stats.reuse, ReuseMode::none);
+                const GenOut draft_branch = run_generate(*draft_engine, branch_prompt, 8, greedy,
+                                                         {}, k_generation_tokens);
+                SEPPIA_TEST_EQ(draft_branch.stats.reuse, ReuseMode::checkpoint);
+                SEPPIA_TEST_EQ(draft_branch.stats.reused_tokens, 512);
+                SEPPIA_TEST_EQ(draft_branch.tokens.size(), std::size_t{8});
+            }
+        } catch (const std::exception& e) {
+            std::printf("SKIP: DFlash2 boundary reuse (%s)\n", e.what());
+        }
 
         opt.tier.host_mode = tier::HostMode::fixed_bytes;
         auto park_engine = open_engine(opt);
@@ -84,6 +134,17 @@ int main() {
         if (!sealed_kv) {
             SEPPIA_TEST_CHECK(park_out.tokens == none_out.tokens);
         }
+
+        const GenOut park_boundary = run_generate(*park_engine, boundary_prompt, 8, greedy, {},
+                                                  k_generation_tokens);
+        SEPPIA_TEST_EQ(park_boundary.stats.reuse, ReuseMode::none);
+        const GenOut park_branch = run_generate(*park_engine, branch_prompt, 8, greedy, {},
+                                                k_generation_tokens);
+        SEPPIA_TEST_EQ(park_branch.stats.reuse, ReuseMode::checkpoint);
+        const GenOut park_repeat = run_generate(*park_engine, boundary_prompt, 8, greedy, {},
+                                                k_generation_tokens);
+        SEPPIA_TEST_EQ(park_repeat.stats.reuse, ReuseMode::parked);
+        SEPPIA_TEST_EQ(park_repeat.stats.reused_tokens, 512);
 
         std::printf("PASS model_reuse: %s (%zu tokens)\n",
                     sealed_kv ? "extend == checkpoint == parked (exact & prefix, seal ring-wrap)"
