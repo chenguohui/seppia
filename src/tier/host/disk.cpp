@@ -11,8 +11,10 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <ranges>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -22,6 +24,7 @@ namespace {
 constexpr std::array<char, 4> k_magic = {'S', 'P', 'K', 'V'};
 constexpr uint32_t k_version = 2;
 constexpr std::size_t k_header_bytes = 88;
+constexpr char k_warm_prefix_suffix[] = ".warm.kv";
 constexpr uint64_t k_max_tokens = uint64_t{1} << 22;
 constexpr uint64_t k_max_drafter_context_tokens = uint64_t{1} << 20;
 constexpr uint64_t k_max_runtime_metadata = uint64_t{1} << 20;
@@ -130,12 +133,21 @@ bool write_atomic(const std::filesystem::path& file_path, const FileHeader& hdr,
     }
 
     try {
-        os::atomic_replace(tmp_path, file_path, true);
+        os::atomic_replace(tmp_path, file_path, false);
     } catch (const std::exception&) {
         cleanup();
         return false;
     }
     return true;
+}
+
+bool read_payload(const std::filesystem::path& path, uint64_t offset_bytes,
+                  std::span<std::byte> out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) return false;
+    in.seekg(static_cast<std::streamoff>(offset_bytes), std::ios::beg);
+    in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    return in.good() && static_cast<std::size_t>(in.gcount()) == out.size();
 }
 
 class DiskStore final : public Store {
@@ -159,13 +171,14 @@ class DiskStore final : public Store {
     std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt,
                                            int min_tokens) const override {
         std::lock_guard lock(mu_);
-        return find_longest_prefix(slots_, prompt, min_tokens, Location::disk, true);
+        auto restorable = slots_ | std::views::filter([](const Slot& s) { return s.is_restorable; });
+        return find_longest_prefix(restorable, prompt, min_tokens, Location::disk, true);
     }
 
     std::shared_ptr<const Meta> meta(uint64_t id) const override {
         std::lock_guard lock(mu_);
         for (const Slot& s : slots_) {
-            if (s.id == id) return s.meta;
+            if (s.id == id && s.is_restorable) return s.meta;
         }
         return nullptr;
     }
@@ -181,18 +194,38 @@ class DiskStore final : public Store {
     std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob) override {
         std::lock_guard lock(mu_);
         if (blob.size() > budget_bytes_) return std::nullopt;
+        const std::size_t remaining_bytes = budget_bytes_ - blob.size();
 
-        const std::filesystem::path target = entry_path(entry.tokens);
-        for (std::size_t i = slots_.size(); i > 0; --i) {
-            const std::size_t idx = i - 1;
-            const bool same_path = slots_[idx].file_path == target;
-            if (same_path || is_superseded_by(slots_[idx].meta->entry.tokens, entry.tokens)) {
-                erase_at_locked(idx, !same_path);
+        if (!entry.warmed_prefix) {
+            std::size_t warmed_bytes = 0;
+            for (const Slot& slot : slots_) {
+                const Entry& stored = slot.meta->entry;
+                if (!stored.warmed_prefix || !slot.is_restorable) continue;
+                if (stored.tokens == entry.tokens) return slot.id;
+                warmed_bytes += slot.meta->payload_bytes;
             }
+            if (warmed_bytes > remaining_bytes) return std::nullopt;
         }
 
-        while (used_bytes_ + blob.size() > budget_bytes_) {
-            if (!evict_lru_locked()) return std::nullopt;
+        const auto suffix = entry.warmed_prefix ? k_warm_prefix_suffix : ".kv";
+        const auto target = dir_ / (os::hex_u64(fingerprint_.model_hash) + "_" +
+                                    os::hex_u64(hash_tokens(entry.tokens)) + suffix);
+        std::size_t replaced_bytes = 0;
+        for (std::size_t i = slots_.size(); i > 0; --i) {
+            const std::size_t idx = i - 1;
+            const Slot& slot = slots_[idx];
+            if (slot.file_path == target) {
+                replaced_bytes = slot.meta->payload_bytes;
+                continue;
+            }
+            const Entry& stored = slot.meta->entry;
+            const bool superseded = !stored.warmed_prefix &&
+                                    is_superseded_by(stored.tokens, entry.tokens);
+            if (superseded && !erase_at_locked(idx)) return std::nullopt;
+        }
+
+        while (used_bytes_ - replaced_bytes > remaining_bytes) {
+            if (!evict_lru_locked(entry.warmed_prefix, target)) return std::nullopt;
         }
 
         const uint64_t tick = ++clock_;
@@ -204,21 +237,25 @@ class DiskStore final : public Store {
         hdr.payload_bytes = static_cast<uint64_t>(blob.size());
         hdr.last_used_tick = tick;
 
-        if (!write_atomic(target, hdr, entry, blob)) return std::nullopt;
-
         const uint64_t payload_offset =
             k_header_bytes + entry.tokens.size() * sizeof(int32_t) +
             entry.drafter_context.size() * sizeof(int32_t) +
             entry.runtime_metadata.size() * sizeof(int32_t);
-        const uint64_t id = next_id_++;
+        const uint64_t id = next_id_;
         auto m = std::make_shared<const Meta>(Meta{
             id,
             std::move(entry),
             blob.size(),
             Location::disk,
         });
-        slots_.push_back(Slot{id, target, payload_offset, tick, std::move(m)});
-        used_bytes_ += blob.size();
+        Slot next{id, target, payload_offset, tick, std::move(m)};
+        if (!write_atomic(target, hdr, next.meta->entry, blob)) return std::nullopt;
+
+        const auto replaced = std::ranges::find(slots_, target, &Slot::file_path);
+        if (replaced == slots_.end()) slots_.push_back(std::move(next));
+        else *replaced = std::move(next);
+        used_bytes_ = used_bytes_ - replaced_bytes + blob.size();
+        ++next_id_;
         return id;
     }
 
@@ -226,25 +263,15 @@ class DiskStore final : public Store {
         std::lock_guard lock(mu_);
         const auto it = std::find_if(slots_.begin(), slots_.end(),
                                      [id](const Slot& s) { return s.id == id; });
-        if (it == slots_.end()) return false;
+        if (it == slots_.end() || !it->is_restorable) return false;
         if (out_blob.size() != it->meta->payload_bytes) {
             throw std::invalid_argument(
                 "tier::disk::restore_bytes: out_blob size mismatch payload_bytes");
         }
 
-        if (!out_blob.empty()) {
-            std::ifstream in(it->file_path, std::ios::binary);
-            if (!in.is_open()) {
-                erase_at_locked(static_cast<std::size_t>(it - slots_.begin()), false);
-                return false;
-            }
-            in.seekg(static_cast<std::streamoff>(it->payload_offset_bytes), std::ios::beg);
-            in.read(reinterpret_cast<char*>(out_blob.data()),
-                    static_cast<std::streamsize>(out_blob.size()));
-            if (!in.good() || static_cast<std::size_t>(in.gcount()) != out_blob.size()) {
-                erase_at_locked(static_cast<std::size_t>(it - slots_.begin()), true);
-                return false;
-            }
+        if (!out_blob.empty() && !read_payload(it->file_path, it->payload_offset_bytes, out_blob)) {
+            discard_at_locked(static_cast<std::size_t>(it - slots_.begin()));
+            return false;
         }
 
         it->last_used_tick = ++clock_;
@@ -258,7 +285,7 @@ class DiskStore final : public Store {
         std::lock_guard lock(mu_);
         for (std::size_t i = 0; i < slots_.size(); ++i) {
             if (slots_[i].id == id) {
-                erase_at_locked(i, true);
+                erase_at_locked(i);
                 return;
             }
         }
@@ -266,12 +293,9 @@ class DiskStore final : public Store {
 
     void clear() override {
         std::lock_guard lock(mu_);
-        for (const Slot& s : slots_) {
-            std::error_code ec;
-            std::filesystem::remove(s.file_path, ec);
+        for (std::size_t i = slots_.size(); i > 0; --i) {
+            discard_at_locked(i - 1);
         }
-        slots_.clear();
-        used_bytes_ = 0;
     }
 
     Stats stats() const override {
@@ -288,6 +312,7 @@ class DiskStore final : public Store {
         uint64_t payload_offset_bytes = 0;
         uint64_t last_used_tick = 0;
         std::shared_ptr<const Meta> meta;
+        bool is_restorable = true;
     };
 
     struct LoadedEntry {
@@ -299,28 +324,36 @@ class DiskStore final : public Store {
         Entry entry;
     };
 
-    std::filesystem::path entry_path(std::span<const int32_t> tokens) const {
-        return dir_ / (os::hex_u64(fingerprint_.model_hash) + "_" + os::hex_u64(hash_tokens(tokens)) + ".kv");
-    }
-
-    void erase_at_locked(std::size_t idx, bool unlink_file) {
-        const std::size_t bytes = slots_[idx].meta ? slots_[idx].meta->payload_bytes : 0;
-        const std::filesystem::path p = std::move(slots_[idx].file_path);
+    bool erase_at_locked(std::size_t idx) {
+        const Slot& slot = slots_[idx];
+        std::error_code ec;
+        std::filesystem::remove(slot.file_path, ec);
+        if (ec) return false;
+        used_bytes_ -= slot.meta->payload_bytes;
         slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(idx));
-        used_bytes_ -= bytes;
-        if (unlink_file) {
-            std::error_code ec;
-            std::filesystem::remove(p, ec);
-        }
+        return true;
     }
 
-    bool evict_lru_locked() {
-        if (slots_.empty()) return false;
-        std::size_t best = 0;
-        for (std::size_t i = 1; i < slots_.size(); ++i) {
-            if (slots_[i].last_used_tick < slots_[best].last_used_tick) best = i;
+    void discard_at_locked(std::size_t idx) {
+        if (!erase_at_locked(idx)) slots_[idx].is_restorable = false;
+    }
+
+    bool evict_lru_locked(bool allow_warmed_prefix,
+                          const std::filesystem::path& protected_path = {}) {
+        const auto priority = [](const Slot& slot) {
+            return std::pair{slot.is_restorable && slot.meta->entry.warmed_prefix,
+                             slot.last_used_tick};
+        };
+        std::size_t best = slots_.size();
+        for (std::size_t i = 0; i < slots_.size(); ++i) {
+            const Slot& slot = slots_[i];
+            if (slot.file_path == protected_path ||
+                (!allow_warmed_prefix && priority(slot).first)) continue;
+            if (best == slots_.size() || priority(slot) < priority(slots_[best])) {
+                best = i;
+            }
         }
-        erase_at_locked(best, true);
+        if (best == slots_.size() || !erase_at_locked(best)) return false;
         perf::state().note("tier_disk_lru_evict", "disk KV parking evicted LRU conversation");
         return true;
     }
@@ -354,6 +387,7 @@ class DiskStore final : public Store {
         }
 
         Entry entry{};
+        entry.warmed_prefix = p.filename().string().ends_with(k_warm_prefix_suffix);
         entry.tokens.resize(static_cast<std::size_t>(hdr->token_count));
         if (tok_bytes > 0) {
             in.read(reinterpret_cast<char*>(entry.tokens.data()), static_cast<std::streamsize>(tok_bytes));
@@ -385,6 +419,25 @@ class DiskStore final : public Store {
         };
     }
 
+    void remove_duplicates(std::vector<LoadedEntry>& found) {
+        std::unordered_map<std::filesystem::path, const LoadedEntry*> warmed;
+        for (const LoadedEntry& item : found) {
+            if (!item.entry.warmed_prefix) continue;
+            auto ordinary_path = item.file_path;
+            ordinary_path.replace_extension();
+            ordinary_path.replace_extension(".kv");
+            warmed.emplace(std::move(ordinary_path), &item);
+        }
+        for (LoadedEntry& item : found) {
+            if (item.entry.warmed_prefix) continue;
+            const auto match = warmed.find(item.file_path);
+            if (match == warmed.end() || match->second->entry.tokens != item.entry.tokens) continue;
+            std::error_code ec;
+            std::filesystem::remove(item.file_path, ec);
+            if (!ec) item.file_path.clear();
+        }
+    }
+
     void scan_existing() {
         std::error_code ec;
         std::vector<LoadedEntry> found;
@@ -400,6 +453,7 @@ class DiskStore final : public Store {
             if (auto item = inspect_file(p)) found.push_back(std::move(*item));
         }
 
+        remove_duplicates(found);
         std::sort(found.begin(), found.end(), [](const LoadedEntry& a, const LoadedEntry& b) {
             if (a.mtime_ticks != b.mtime_ticks) return a.mtime_ticks < b.mtime_ticks;
             if (a.header_tick != b.header_tick) return a.header_tick < b.header_tick;
@@ -407,6 +461,7 @@ class DiskStore final : public Store {
         });
 
         for (LoadedEntry& item : found) {
+            if (item.file_path.empty()) continue;
             const uint64_t id = next_id_++;
             const uint64_t tick = ++clock_;
             auto m = std::make_shared<const Meta>(Meta{
@@ -421,7 +476,7 @@ class DiskStore final : public Store {
         }
 
         while (used_bytes_ > budget_bytes_) {
-            if (!evict_lru_locked()) break;
+            if (!evict_lru_locked(true)) break;
         }
     }
 
